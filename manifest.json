@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "Web Remote",
+  "version": "1.0.0",
+  "description": "On-screen TV-style remote (arrows, OK, Back, Backspace, Enter, text box) for any web page. Key codes match LG webOS, Samsung Tizen and desktop keyboards.",
+  "permissions": ["storage", "debugger"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Show / hide Web Remote",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["inject.js"],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["keymap.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
