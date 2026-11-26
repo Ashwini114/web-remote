@@ -12,6 +12,7 @@
   let lastTarget = null;   // the page's focused editable element we mirror into
   let writing = false;     // true while we write into lastTarget ourselves
   let highlighted = null;  // element outlined after remote navigation
+  let lastPageFocus = null; // last element focused in the page (keys go back here)
 
   // ---------------------------------------------------------------- UI
   const host = document.createElement('div');
@@ -119,10 +120,12 @@
   window.addEventListener('blur', stopRepeat);
 
   minEl.addEventListener('click', () => save({ minimized: !settings.minimized }));
-  modeEl.addEventListener('change', () => save({ mode: modeEl.value }));
+  // The dropdown and checkbox must not keep focus, or remote keys would land on them.
+  modeEl.addEventListener('change', () => { save({ mode: modeEl.value }); returnFocusToPage(); });
   trustedEl.addEventListener('change', () => {
     save({ trusted: trustedEl.checked });
     if (!trustedEl.checked) chrome.runtime.sendMessage({ type: 'detachAll' });
+    returnFocusToPage();
   });
 
   // Dragging by the title bar.
@@ -214,6 +217,7 @@
     const path = e.composedPath();
     if (path.includes(host)) return;
     const t = path[0];
+    lastPageFocus = t;
     setTarget(isEditable(t) ? t : null);
     if (t !== highlighted) hideHighlight();
   }, true);
@@ -223,7 +227,20 @@
     setTimeout(() => { if (!pageFocus() && document.activeElement !== host) setTarget(null); }, 0);
   }, true);
 
-  document.addEventListener('mousedown', (e) => { if (!e.composedPath().includes(host)) hideHighlight(); }, true);
+  document.addEventListener('mousedown', (e) => {
+    if (e.composedPath().includes(host)) return;
+    hideHighlight();
+    lastPageFocus = null;  // a page click decides focus itself; focusin records it
+  }, true);
+
+  // Hands keyboard focus from the remote back to the page (the TV app's viewport),
+  // so both synthetic and trusted keys reach the page instead of the remote's controls.
+  function returnFocusToPage() {
+    if (document.activeElement !== host) return;
+    const t = lastPageFocus && lastPageFocus.isConnected ? lastPageFocus : liveTarget();
+    if (t) t.focus({ preventScroll: true });
+    if (document.activeElement === host && root.activeElement) root.activeElement.blur();
+  }
 
   // ---------------------------------------------------------------- text mirroring
   function getValue(el) { return el.isContentEditable ? el.innerText : el.value; }
@@ -281,8 +298,8 @@
     // Other keys act on the page, so hand focus back to it.
     if (remoteFocused) {
       const t = liveTarget();
-      if (name === 'enter' && t) t.dispatchEvent(new Event('change', { bubbles: true }));
-      if (t) t.focus({ preventScroll: true }); else textEl.blur();
+      if (name === 'enter' && t && root.activeElement === textEl) t.dispatchEvent(new Event('change', { bubbles: true }));
+      returnFocusToPage();
     }
 
     if (settings.trusted) {

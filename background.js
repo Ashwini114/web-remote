@@ -33,6 +33,9 @@ async function ensureAttached(tabId) {
     if (!/already attached/i.test(err.message)) throw err;
   }
   attached.add(tabId);
+  // Keep the page focused even when DevTools or another window has OS focus,
+  // so the app keeps receiving key presses from the remote.
+  await chrome.debugger.sendCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
 }
 
 async function sendTrustedKey(tabId, k) {
