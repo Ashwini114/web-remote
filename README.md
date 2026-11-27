@@ -33,6 +33,20 @@ Click an input/textarea/contenteditable on the page, then type in the remote's b
 live (works with React/Vue/Angular inputs). The status line shows which field is linked.
 Pressing Enter in the remote box sends Enter to the page field (submits search forms).
 
+### Remote device (webOS DevTools screencast)
+
+When the remote runs inside a DevTools inspector page (for example a webOS TV's remote debugger at
+`http://<tv-ip>:9998`), the app you see is a screencast of the TV, and its input fields exist on the TV, not
+in this page. Typing in the remote box then sends each character, and Backspace for deletions, as key presses
+to the screencast, and DevTools forwards them to the field that is focused on the device. The status line reads
+"Typing goes to the device screen". ⌫ with an empty box deletes a character on the device.
+
+The remote also reads the field that is focused on the device, using the inspector page's own DevTools
+protocol connection. It shows that field's text in the remote box, and the status line reads
+"Typing into: <field> (device)". Text typed with the TV's own keyboard or another remote appears in the box
+within about half a second. While a device field is linked this way, edits in the remote box (typing,
+deleting, clearing) set that field's value directly, so they don't depend on where the device's caret is.
+
 ## How keys reach the page
 
 **Default mode** — dispatches `keydown`/`keyup` to the focused element. Pages that listen for keys (TV apps,

@@ -7,6 +7,10 @@
   const TEXT_INPUT_TYPES = new Set(['text', 'search', 'email', 'url', 'tel', 'password', 'number']);
   const FOCUSABLE = 'a[href], area[href], button, input:not([type="hidden"]), select, textarea, summary, [tabindex], [contenteditable=""], [contenteditable="true"]';
   const DEFAULTS = { visible: true, mode: 'laptop', trusted: false, minimized: false, pos: null };
+  // A DevTools inspector page (e.g. a webOS TV's remote debugger at http://<tv>:9998), where the
+  // app is a screencast of the device: its DOM is on the TV, not here, so text has to be sent
+  // to the device as key presses through the screencast instead of written into a local field.
+  const SCREENCAST = /devtools|inspector/i.test(location.pathname) || /[?&]wss?=/.test(location.search);
 
   let settings = { ...DEFAULTS };
   let lastTarget = null;   // the page's focused editable element we mirror into
@@ -181,6 +185,60 @@
   const isTextInput = (el) => el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && TEXT_INPUT_TYPES.has(el.type));
   const isEditable = (el) => !!el && el.nodeType === 1 && !el.disabled && !el.readOnly && (el.isContentEditable || isTextInput(el));
   const liveTarget = () => (lastTarget && lastTarget.isConnected ? lastTarget : null);
+  // Fields we can mirror text into. TV apps often mark inputs readonly to suppress the
+  // native keyboard and fill them from their own on-screen keyboard, so allow those too.
+  const canMirror = (el) => !!el && el.nodeType === 1 && !el.disabled && (el.isContentEditable || isTextInput(el));
+  const EDITABLE_SEL = 'input, textarea, [contenteditable=""], [contenteditable="true"]';
+
+  // TV apps (spatial-navigation libraries) often "select" a field with a class or data
+  // attribute only, without DOM focus. These are the markers we recognise.
+  const FOCUS_CLASS = /focus|selected|highlight|(^|[_-])active([_-]|$)/i;
+  const NOT_FOCUS_CLASS = /un-?focus|not-?focus|no-?focus|un-?selected|not-?selected|focusable|inactive/i;
+  function looksFocused(el) {
+    if (el.matches(':focus-within')) return true;
+    for (const a of ['data-focused', 'data-focus', 'data-selected', 'aria-selected', 'data-active'])
+      if (el.getAttribute(a) === 'true' || el.getAttribute(a) === '') return true;
+    for (const c of el.classList) if (FOCUS_CLASS.test(c) && !NOT_FOCUS_CLASS.test(c)) return true;
+    return false;
+  }
+
+  function isVisible(el) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return false;
+    const cs = getComputedStyle(el);
+    return cs.visibility !== 'hidden' && cs.display !== 'none';
+  }
+
+  // The field the user means right now: DOM focus first, then a focused wrapper
+  // around a single field, then a field the app highlights with virtual focus.
+  // Returns { el, virtual } or null.
+  function detectTarget() {
+    const a = pageFocus();
+    if (a && canMirror(a)) return { el: a, virtual: false };
+    if (SCREENCAST) return null;  // DevTools' own UI: only link fields the user really focused
+    const scope = a || document;
+    const fields = [...scope.querySelectorAll(EDITABLE_SEL)].filter((f) => canMirror(f) && isVisible(f));
+    if (a && fields.length === 1) return { el: fields[0], virtual: true };  // focused wrapper
+    if (a && !fields.length) return null;  // DOM focus is on a button/link etc.
+    let best = null, bestDepth = Infinity;
+    for (const f of fields) {
+      let n = f;
+      for (let depth = 0; depth <= 4 && n && n !== scope && n !== document.body; depth++, n = n.parentElement) {
+        if (depth < bestDepth && looksFocused(n)) { best = f; bestDepth = depth; break; }
+      }
+    }
+    return best ? { el: best, virtual: true } : null;
+  }
+
+  let targetVirtual = false;  // lastTarget is selected by the app but not DOM-focused
+  function refreshTarget() {
+    if (document.activeElement === host || document.hidden) return;  // don't swap while typing in the remote
+    const d = detectTarget();
+    const virtual = !!(d && d.virtual), modeChanged = virtual !== targetVirtual;
+    targetVirtual = virtual;
+    setTarget(d ? d.el : null);
+    if (d && d.el === lastTarget && modeChanged) setStatus(describe(d.el), 'on');
+  }
 
   // Focused element in the page (through open shadow roots), ignoring the remote.
   function pageFocus() {
@@ -191,7 +249,7 @@
 
   function describe(el) {
     const label = el.getAttribute('aria-label') || el.placeholder || el.name || el.id || (el.isContentEditable ? 'editor' : el.type || 'input');
-    return `Typing into: ${label}`;
+    return `Typing into: ${label}${el === pageFocus() ? '' : ' (selected)'}`;
   }
 
   function setStatus(text, cls = '') { statusEl.textContent = text; statusEl.className = 'status ' + cls; }
@@ -206,8 +264,10 @@
       setStatus(describe(el), 'on');
     } else {
       textEl.value = '';
-      setStatus('No input focused on the page');
+      if (SCREENCAST) setStatus('Typing goes to the device screen', 'on');
+      else setStatus('No input focused on the page');
     }
+    sentText = textEl.value;
   }
 
   function onTargetInput() { if (!writing) syncFromTarget(); }
@@ -218,14 +278,18 @@
     if (path.includes(host)) return;
     const t = path[0];
     lastPageFocus = t;
-    setTarget(isEditable(t) ? t : null);
+    refreshTarget();
     if (t !== highlighted) hideHighlight();
   }, true);
 
   document.addEventListener('focusout', (e) => {
     if (e.relatedTarget) return;
-    setTimeout(() => { if (!pageFocus() && document.activeElement !== host) setTarget(null); }, 0);
+    setTimeout(refreshTarget, 0);
   }, true);
+
+  // Virtual focus moves without any focus events, and real focus changes made while the
+  // window lacks OS focus (e.g. DevTools focused) don't fire them either, so also poll.
+  setInterval(refreshTarget, 300);
 
   document.addEventListener('mousedown', (e) => {
     if (e.composedPath().includes(host)) return;
@@ -237,7 +301,8 @@
   // so both synthetic and trusted keys reach the page instead of the remote's controls.
   function returnFocusToPage() {
     if (document.activeElement !== host) return;
-    const t = lastPageFocus && lastPageFocus.isConnected ? lastPageFocus : liveTarget();
+    // Don't DOM-focus a virtually selected field: that would fight the app's own navigation.
+    const t = lastPageFocus && lastPageFocus.isConnected ? lastPageFocus : targetVirtual ? null : liveTarget();
     if (t) t.focus({ preventScroll: true });
     if (document.activeElement === host && root.activeElement) root.activeElement.blur();
   }
@@ -264,10 +329,79 @@
   }
 
   textEl.addEventListener('input', () => {
+    if (!liveTarget()) {
+      const d = detectTarget(), typed = textEl.value;
+      if (d) { targetVirtual = d.virtual; setTarget(d.el); textEl.value = typed; }
+    }
     const t = liveTarget();
     if (t) setValue(t, textEl.value);
+    else if (SCREENCAST) typeToDevice(textEl.value);
     else setStatus('Click an input on the page first', 'err');
   });
+
+  // ---------------------------------------------------------------- typing through a screencast
+  let sentText = '';  // what the remote box held when we last sent keys to the device
+  let lastTypedAt = 0;
+  let deviceField = null;  // { value, label } of the field focused on the device, if known
+  let deviceGen = 0;       // bumped on every write, so reads sent before it are ignored
+
+  // Mirror the device's focused field into the remote box. inject.js reads it over the
+  // DevTools page's own protocol connection to the device.
+  if (SCREENCAST) {
+    window.addEventListener('webremote:device-state', (e) => {
+      let d;
+      try { d = JSON.parse(e.detail); } catch { return; }
+      if (!d.connected || liveTarget() || d.gen !== deviceGen) return;
+      // Our keys may not have reached the device yet: don't overwrite what was just typed.
+      if (Date.now() - lastTypedAt < 800) return;
+      const f = d.field;
+      if (f) {
+        if (textEl.value !== f.value) textEl.value = f.value;
+        sentText = f.value;
+        setStatus(`Typing into: ${f.label} (device)`, 'on');
+      } else if (deviceField) {
+        textEl.value = sentText = '';
+        setStatus('Typing goes to the device screen', 'on');
+      }
+      deviceField = f;
+    });
+    setInterval(() => { if (!document.hidden) window.dispatchEvent(new CustomEvent('webremote:device-read', { detail: JSON.stringify({ gen: deviceGen }) })); }, 400);
+  }
+
+  function charKey(ch) {
+    const up = ch.toUpperCase();
+    if (/^[a-z]$/i.test(ch)) return { key: ch, code: 'Key' + up, keyCode: up.charCodeAt(0) };
+    if (/^[0-9]$/.test(ch)) return { key: ch, code: 'Digit' + ch, keyCode: ch.charCodeAt(0) };
+    if (ch === ' ') return { key: ch, code: 'Space', keyCode: 32 };
+    return { key: ch, code: '', keyCode: 0 };
+  }
+
+  // Sends the difference between what was sent before and the box's new value: Backspace
+  // for removed characters, then the added ones (assumes the device caret is at the end).
+  function typeToDevice(value) {
+    // With a device field known, set its value directly: exact, and independent of the caret.
+    if (deviceField) {
+      deviceGen++;
+      window.dispatchEvent(new CustomEvent('webremote:device-write', { detail: JSON.stringify({ value }) }));
+      sentText = value;
+      lastTypedAt = Date.now();
+      return;
+    }
+    let p = 0;
+    while (p < sentText.length && p < value.length && sentText[p] === value[p]) p++;
+    for (let i = sentText.length; i > p; i--) { dispatchKey('keydown', KEYS.backspace); dispatchKey('keyup', KEYS.backspace); }
+    for (const ch of value.slice(p)) {
+      const k = charKey(ch);
+      dispatchKey('keydown', k);
+      dispatchKey('keypress', { ...k, charCode: ch.codePointAt(0) });
+      dispatchKey('keyup', k);
+    }
+    sentText = value;
+    lastTypedAt = Date.now();
+    if (!deviceField) setStatus('Typing goes to the device screen', 'on');
+    // The screencast grabs focus when it receives keys; keep typing in the remote box.
+    if (root.activeElement !== textEl) textEl.focus({ preventScroll: true });
+  }
   textEl.addEventListener('change', () => { const t = liveTarget(); if (t) t.dispatchEvent(new Event('change', { bubbles: true })); });
   textEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); pressKey('enter'); } });
 
@@ -276,7 +410,7 @@
 
   function dispatchKey(type, k) {
     window.dispatchEvent(new CustomEvent('webremote:key', {
-      detail: JSON.stringify({ type, key: k.key, code: k.code, keyCode: k.keyCode }),
+      detail: JSON.stringify({ type, key: k.key, code: k.code, keyCode: k.keyCode, charCode: k.charCode || 0 }),
     }));
     const prevented = document.documentElement.getAttribute('data-webremote-prevented') === '1';
     document.documentElement.removeAttribute('data-webremote-prevented');
@@ -290,7 +424,8 @@
 
     const remoteFocused = document.activeElement === host;
     // Backspace while typing in the remote box edits that box, which mirrors to the page.
-    if (remoteFocused && name === 'backspace') {
+    // (With an empty box on a screencast, send a real Backspace to delete text already on the device.)
+    if (remoteFocused && name === 'backspace' && !(SCREENCAST && !liveTarget() && !textEl.value)) {
       deleteBackward(textEl);
       textEl.dispatchEvent(new Event('input'));
       return;
@@ -309,7 +444,7 @@
       } catch (err) {
         setStatus('Trusted keys failed: ' + err.message, 'err');
       }
-      setTimeout(syncFromTarget, 30);
+      setTimeout(() => { refreshTarget(); syncFromTarget(); }, 50);
       return;
     }
 
@@ -318,6 +453,7 @@
     if (!prevented) defaultAction(name, el);
     dispatchKey('keyup', k);
     syncFromTarget();
+    setTimeout(refreshTarget, 50);  // let the app re-render its selection first
   }
 
   // Synthetic key events don't trigger the browser's built-in behaviour, so
@@ -475,6 +611,5 @@
   window.addEventListener('resize', () => highlighted && positionHighlight());
 
   // Pick up an input that was already focused before the script loaded.
-  const initial = pageFocus();
-  if (isEditable(initial)) setTarget(initial);
+  refreshTarget();
 })();
